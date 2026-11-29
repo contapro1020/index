@@ -4,7 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AutoCut AI - Cortador de Vídeo</title>
-    <!-- Carrega o FFmpeg.wasm v0.11 (versão single-thread estável para celular sem precisar de headers especiais) -->
     <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js"></script>
     <style>
         :root {
@@ -92,7 +91,7 @@
             font-size: 0.85rem;
             color: #ddd;
             white-space: pre-wrap;
-            max-height: 150px;
+            max-height: 160px;
             overflow-y: auto;
             display: none;
         }
@@ -122,7 +121,7 @@
     <label for="videoInput">1. Escolha o Vídeo Original (MP4):</label>
     <input type="file" id="videoInput" accept="video/*">
 
-    <label for="audioInput">2. Narração da IA (MP3/WAV - Opcional):</label>
+    <label for="audioInput">2. Narração da IA (MP3/WAV/M4A - Opcional):</label>
     <input type="file" id="audioInput" accept="audio/*">
 
     <label for="cortesInput">3. Cole os Tempos (segundos):</label>
@@ -142,12 +141,15 @@
 
 <script>
     const { createFFmpeg, fetchFile } = FFmpeg;
-    // mainName: 'main' força o modo single-thread, ideal para rodar direto no Chrome do celular sem configurações de servidor
-    const ffmpeg = createFFmpeg({ 
-        log: true,
-        corePath: 'https://unpkg.com/@ffmpeg/core-st@0.11.1/dist/ffmpeg-core.js',
-        mainName: 'main'
-    });
+    let ffmpeg = criarInstanciaFFmpeg();
+
+    function criarInstanciaFFmpeg() {
+        return createFFmpeg({ 
+            log: true,
+            corePath: 'https://unpkg.com/@ffmpeg/core-st@0.11.1/dist/ffmpeg-core.js',
+            mainName: 'main'
+        });
+    }
 
     const statusDiv = document.getElementById('status');
     const processBtn = document.getElementById('processBtn');
@@ -160,12 +162,13 @@
         statusDiv.scrollTop = statusDiv.scrollHeight;
     }
 
-    // Extrai pares (inicio, fim) de qualquer texto colado (aceita lista Python ou formato simples)
     function extrairTempos(texto) {
+        // Ignora comentários após # antes de extrair os pares (inicio, fim)
+        const semComentarios = texto.replace(/#.*$/gm, '');
         const regex = /\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)/g;
         const pares = [];
         let match;
-        while ((match = regex.exec(texto)) !== null) {
+        while ((match = regex.exec(semComentarios)) !== null) {
             pares.push({
                 inicio: parseFloat(match[1]),
                 fim: parseFloat(match[2])
@@ -200,24 +203,30 @@
                 await ffmpeg.load();
             }
 
-            log("📂 Lendo vídeo para a memória...");
-            ffmpeg.FS('writeFile', 'input.mp4', await fetchFile(videoFile));
+            log("📂 Montando vídeo direto do dispositivo (economia de RAM)...");
+            try { ffmpeg.FS('mkdir', '/work'); } catch (e) {}
+            ffmpeg.FS('mount', 'WORKERFS', { files: [videoFile] }, '/work');
+            const caminhoVideo = `/work/${videoFile.name}`;
 
             let listaConcat = "";
 
             for (let i = 0; i < cortes.length; i++) {
                 const { inicio, fim } = cortes[i];
-                const duracao = fim - inicio;
+                const duracao = (fim - inicio).toFixed(2);
                 const nomeClipe = `parte_${i}.mp4`;
 
                 log(`✂️ Cortando trecho ${i + 1}/${cortes.length} (${inicio}s até ${fim}s)...`);
                 
-                // -ss antes de -i faz o corte ultra-rápido; -an remove o áudio original se houver narração
-                const args = ['-ss', `${inicio}`, '-i', 'input.mp4', '-t', `${duracao}`, '-c:v', 'libx264', '-preset', 'ultrafast'];
+                // -c copy corta sem reencodar: instantâneo e não estoura a memória do celular
+                const args = [
+                    '-ss', `${inicio}`,
+                    '-i', caminhoVideo,
+                    '-t', `${duracao}`,
+                    '-c', 'copy',
+                    '-avoid_negative_ts', 'make_zero'
+                ];
                 if (audioFile) {
-                    args.push('-an'); // Remove áudio original
-                } else {
-                    args.push('-c:a', 'aac');
+                    args.push('-an');
                 }
                 args.push(nomeClipe);
 
@@ -233,10 +242,22 @@
 
             if (audioFile) {
                 log("🎙️ Adicionando a narração da IA...");
-                ffmpeg.FS('writeFile', 'narracao.mp3', await fetchFile(audioFile));
-                // Junta o vídeo mudo com o áudio da narração (-shortest corta se um acabar antes, ou mantém o vídeo)
-                await ffmpeg.run('-i', 'unido.mp4', '-i', 'narracao.mp3', '-c:v', 'copy', '-c:a', 'aac', '-map', '0:v:0', '-map', '1:a:0', 'final.mp4');
+                const extAudio = audioFile.name.split('.').pop() || 'mp3';
+                const nomeAudio = `narracao.${extAudio}`;
+                ffmpeg.FS('writeFile', nomeAudio, await fetchFile(audioFile));
+                
+                await ffmpeg.run(
+                    '-i', 'unido.mp4',
+                    '-i', nomeAudio,
+                    '-c:v', 'copy',
+                    '-c:a', 'aac',
+                    '-map', '0:v:0',
+                    '-map', '1:a:0',
+                    '-shortest',
+                    'final.mp4'
+                );
                 arquivoFinal = 'final.mp4';
+                try { ffmpeg.FS('unlink', nomeAudio); } catch (e) {}
             }
 
             log("✅ Concluído! Preparando download...");
@@ -246,15 +267,19 @@
             downloadLink.href = url;
             downloadArea.style.display = 'block';
 
-            // Limpa memória
-            ffmpeg.FS('unlink', 'input.mp4');
-            ffmpeg.FS('unlink', 'lista.txt');
+            // Limpeza de memória
+            try { ffmpeg.FS('unmount', '/work'); } catch (e) {}
+            try { ffmpeg.FS('unlink', 'lista.txt'); } catch (e) {}
+            try { ffmpeg.FS('unlink', 'unido.mp4'); } catch (e) {}
+            try { ffmpeg.FS('unlink', 'final.mp4'); } catch (e) {}
             for (let i = 0; i < cortes.length; i++) {
-                ffmpeg.FS('unlink', `parte_${i}.mp4`);
+                try { ffmpeg.FS('unlink', `parte_${i}.mp4`); } catch (e) {}
             }
 
         } catch (err) {
             log("❌ Erro durante o processamento: " + err.message);
+            log("🔄 Reiniciando motor FFmpeg para a próxima tentativa...");
+            ffmpeg = criarInstanciaFFmpeg();
             console.error(err);
         } finally {
             processBtn.disabled = false;
