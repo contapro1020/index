@@ -163,7 +163,6 @@
     }
 
     function extrairTempos(texto) {
-        // Ignora comentários após # antes de extrair os pares (inicio, fim)
         const semComentarios = texto.replace(/#.*$/gm, '');
         const regex = /\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)/g;
         const pares = [];
@@ -203,10 +202,8 @@
                 await ffmpeg.load();
             }
 
-            log("📂 Montando vídeo direto do dispositivo (economia de RAM)...");
-            try { ffmpeg.FS('mkdir', '/work'); } catch (e) {}
-            ffmpeg.FS('mount', 'WORKERFS', { files: [videoFile] }, '/work');
-            const caminhoVideo = `/work/${videoFile.name}`;
+            log("📂 Lendo vídeo para a memória...");
+            ffmpeg.FS('writeFile', 'input.mp4', await fetchFile(videoFile));
 
             let listaConcat = "";
 
@@ -217,10 +214,10 @@
 
                 log(`✂️ Cortando trecho ${i + 1}/${cortes.length} (${inicio}s até ${fim}s)...`);
                 
-                // -c copy corta sem reencodar: instantâneo e não estoura a memória do celular
+                // -c copy corta instantaneamente sem usar CPU/RAM de reencodificação
                 const args = [
                     '-ss', `${inicio}`,
-                    '-i', caminhoVideo,
+                    '-i', 'input.mp4',
                     '-t', `${duracao}`,
                     '-c', 'copy',
                     '-avoid_negative_ts', 'make_zero'
@@ -234,9 +231,18 @@
                 listaConcat += `file '${nomeClipe}'\n`;
             }
 
+            // Libera o vídeo original da memória imediatamente após os cortes
+            try { ffmpeg.FS('unlink', 'input.mp4'); } catch (e) {}
+
             log("🔗 Juntando todos os trechos...");
             ffmpeg.FS('writeFile', 'lista.txt', listaConcat);
             await ffmpeg.run('-f', 'concat', '-safe', '0', '-i', 'lista.txt', '-c', 'copy', 'unido.mp4');
+
+            // Limpa os clipes intermediários da memória
+            try { ffmpeg.FS('unlink', 'lista.txt'); } catch (e) {}
+            for (let i = 0; i < cortes.length; i++) {
+                try { ffmpeg.FS('unlink', `parte_${i}.mp4`); } catch (e) {}
+            }
 
             let arquivoFinal = 'unido.mp4';
 
@@ -258,6 +264,7 @@
                 );
                 arquivoFinal = 'final.mp4';
                 try { ffmpeg.FS('unlink', nomeAudio); } catch (e) {}
+                try { ffmpeg.FS('unlink', 'unido.mp4'); } catch (e) {}
             }
 
             log("✅ Concluído! Preparando download...");
@@ -267,14 +274,7 @@
             downloadLink.href = url;
             downloadArea.style.display = 'block';
 
-            // Limpeza de memória
-            try { ffmpeg.FS('unmount', '/work'); } catch (e) {}
-            try { ffmpeg.FS('unlink', 'lista.txt'); } catch (e) {}
-            try { ffmpeg.FS('unlink', 'unido.mp4'); } catch (e) {}
-            try { ffmpeg.FS('unlink', 'final.mp4'); } catch (e) {}
-            for (let i = 0; i < cortes.length; i++) {
-                try { ffmpeg.FS('unlink', `parte_${i}.mp4`); } catch (e) {}
-            }
+            try { ffmpeg.FS('unlink', arquivoFinal); } catch (e) {}
 
         } catch (err) {
             log("❌ Erro durante o processamento: " + err.message);
