@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AutoCut AI - Cortador de Vídeo</title>
+    <!-- Carrega o FFmpeg.wasm v0.11 (versão single-thread estável para celular sem precisar de headers especiais) -->
+    <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js"></script>
+    <style>
+        :root {
+            --bg: #121212;
+            --card: #1e1e1e;
+            --primary: #00e676;
+            --primary-dark: #00b248;
+            --text: #ffffff;
+            --muted: #aaaaaa;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            margin: 0;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .container {
+            width: 100%;
+            max-width: 500px;
+            background: var(--card);
+            padding: 20px;
+            border-radius: 16px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+            box-sizing: border-box;
+        }
+        h2 {
+            margin-top: 0;
+            text-align: center;
+            color: var(--primary);
+            font-size: 1.4rem;
+        }
+        label {
+            display: block;
+            margin-top: 16px;
+            margin-bottom: 6px;
+            font-weight: 600;
+            font-size: 0.9rem;
+            color: var(--muted);
+        }
+        input[type="file"], textarea {
+            width: 100%;
+            background: #2c2c2c;
+            border: 1px solid #3d3d3d;
+            color: var(--text);
+            padding: 12px;
+            border-radius: 10px;
+            box-sizing: border-box;
+            font-size: 0.95rem;
+        }
+        textarea {
+            height: 140px;
+            font-family: monospace;
+            resize: vertical;
+        }
+        button {
+            width: 100%;
+            margin-top: 20px;
+            padding: 15px;
+            background: var(--primary);
+            color: #000;
+            font-weight: bold;
+            font-size: 1rem;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        button:disabled {
+            background: #555;
+            color: #888;
+            cursor: not-allowed;
+        }
+        button:hover:not(:disabled) {
+            background: var(--primary-dark);
+        }
+        #status {
+            margin-top: 16px;
+            padding: 12px;
+            background: #252525;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            color: #ddd;
+            white-space: pre-wrap;
+            max-height: 150px;
+            overflow-y: auto;
+            display: none;
+        }
+        #downloadArea {
+            margin-top: 20px;
+            text-align: center;
+            display: none;
+        }
+        .btn-download {
+            display: inline-block;
+            width: 100%;
+            padding: 15px;
+            background: #2979ff;
+            color: white;
+            text-decoration: none;
+            font-weight: bold;
+            border-radius: 10px;
+            box-sizing: border-box;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>🎬 AutoCut AI</h2>
+    
+    <label for="videoInput">1. Escolha o Vídeo Original (MP4):</label>
+    <input type="file" id="videoInput" accept="video/*">
+
+    <label for="audioInput">2. Narração da IA (MP3/WAV - Opcional):</label>
+    <input type="file" id="audioInput" accept="audio/*">
+
+    <label for="cortesInput">3. Cole os Tempos (segundos):</label>
+    <textarea id="cortesInput" placeholder="Ex:
+(25, 32),
+(122, 135),
+(238, 252)"></textarea>
+
+    <button id="processBtn" onclick="processarVideo()">⚡ Cortar e Juntar Vídeo</button>
+
+    <div id="status"></div>
+
+    <div id="downloadArea">
+        <a id="downloadLink" class="btn-download" download="resumo_pronto.mp4">⬇️ Baixar Vídeo Pronto</a>
+    </div>
+</div>
+
+<script>
+    const { createFFmpeg, fetchFile } = FFmpeg;
+    // mainName: 'main' força o modo single-thread, ideal para rodar direto no Chrome do celular sem configurações de servidor
+    const ffmpeg = createFFmpeg({ 
+        log: true,
+        corePath: 'https://unpkg.com/@ffmpeg/core-st@0.11.1/dist/ffmpeg-core.js',
+        mainName: 'main'
+    });
+
+    const statusDiv = document.getElementById('status');
+    const processBtn = document.getElementById('processBtn');
+    const downloadArea = document.getElementById('downloadArea');
+    const downloadLink = document.getElementById('downloadLink');
+
+    function log(msg) {
+        statusDiv.style.display = 'block';
+        statusDiv.textContent += msg + '\n';
+        statusDiv.scrollTop = statusDiv.scrollHeight;
+    }
+
+    // Extrai pares (inicio, fim) de qualquer texto colado (aceita lista Python ou formato simples)
+    function extrairTempos(texto) {
+        const regex = /\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)/g;
+        const pares = [];
+        let match;
+        while ((match = regex.exec(texto)) !== null) {
+            pares.push({
+                inicio: parseFloat(match[1]),
+                fim: parseFloat(match[2])
+            });
+        }
+        return pares;
+    }
+
+    async function processarVideo() {
+        const videoFile = document.getElementById('videoInput').files[0];
+        const audioFile = document.getElementById('audioInput').files[0];
+        const textoCortes = document.getElementById('cortesInput').value;
+
+        if (!videoFile) {
+            alert("Por favor, selecione o arquivo de vídeo primeiro!");
+            return;
+        }
+
+        const cortes = extrairTempos(textoCortes);
+        if (cortes.length === 0) {
+            alert("Nenhum tempo válido encontrado! Use o formato (inicio, fim), ex: (25, 32)");
+            return;
+        }
+
+        processBtn.disabled = true;
+        downloadArea.style.display = 'none';
+        statusDiv.textContent = '';
+
+        try {
+            if (!ffmpeg.isLoaded()) {
+                log("⏳ Carregando motor FFmpeg (só demora na 1ª vez)...");
+                await ffmpeg.load();
+            }
+
+            log("📂 Lendo vídeo para a memória...");
+            ffmpeg.FS('writeFile', 'input.mp4', await fetchFile(videoFile));
+
+            let listaConcat = "";
+
+            for (let i = 0; i < cortes.length; i++) {
+                const { inicio, fim } = cortes[i];
+                const duracao = fim - inicio;
+                const nomeClipe = `parte_${i}.mp4`;
+
+                log(`✂️ Cortando trecho ${i + 1}/${cortes.length} (${inicio}s até ${fim}s)...`);
+                
+                // -ss antes de -i faz o corte ultra-rápido; -an remove o áudio original se houver narração
+                const args = ['-ss', `${inicio}`, '-i', 'input.mp4', '-t', `${duracao}`, '-c:v', 'libx264', '-preset', 'ultrafast'];
+                if (audioFile) {
+                    args.push('-an'); // Remove áudio original
+                } else {
+                    args.push('-c:a', 'aac');
+                }
+                args.push(nomeClipe);
+
+                await ffmpeg.run(...args);
+                listaConcat += `file '${nomeClipe}'\n`;
+            }
+
+            log("🔗 Juntando todos os trechos...");
+            ffmpeg.FS('writeFile', 'lista.txt', listaConcat);
+            await ffmpeg.run('-f', 'concat', '-safe', '0', '-i', 'lista.txt', '-c', 'copy', 'unido.mp4');
+
+            let arquivoFinal = 'unido.mp4';
+
+            if (audioFile) {
+                log("🎙️ Adicionando a narração da IA...");
+                ffmpeg.FS('writeFile', 'narracao.mp3', await fetchFile(audioFile));
+                // Junta o vídeo mudo com o áudio da narração (-shortest corta se um acabar antes, ou mantém o vídeo)
+                await ffmpeg.run('-i', 'unido.mp4', '-i', 'narracao.mp3', '-c:v', 'copy', '-c:a', 'aac', '-map', '0:v:0', '-map', '1:a:0', 'final.mp4');
+                arquivoFinal = 'final.mp4';
+            }
+
+            log("✅ Concluído! Preparando download...");
+            const data = ffmpeg.FS('readFile', arquivoFinal);
+            const url = URL.createObjectURL(new Blob([data.buffer], { type: 'video/mp4' }));
+
+            downloadLink.href = url;
+            downloadArea.style.display = 'block';
+
+            // Limpa memória
+            ffmpeg.FS('unlink', 'input.mp4');
+            ffmpeg.FS('unlink', 'lista.txt');
+            for (let i = 0; i < cortes.length; i++) {
+                ffmpeg.FS('unlink', `parte_${i}.mp4`);
+            }
+
+        } catch (err) {
+            log("❌ Erro durante o processamento: " + err.message);
+            console.error(err);
+        } finally {
+            processBtn.disabled = false;
+        }
+    }
+</script>
+
+</body>
+</html>
